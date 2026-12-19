@@ -2514,20 +2514,40 @@ restored or due archive is deleted.
    `canceled` or `incomplete_expired` subscription: at once, or 3 days after `plan_ended_at` when
    `cancellation_details.reason` is `payment_failed` (`POOL_UNPAID_ARCHIVE_AFTER_MS`).
 2. `sync` makes a new `age` X25519 key, starts a multipart upload in `openbot-pool-archive-eu` with the
-   operator key, and sends the machine only the `age` recipient and a presigned URL for each 100 MiB
-   part. The machine runs `move-from-boat.sh export - | age -r <recipient>`. Then
-   `pool-archive-upload.py` reads the encrypted stream in order and calculates its SHA-256.
-   Four workers (`PARALLEL_PARTS`) upload the parts. Each worker keeps one part in a temporary
-   file, so the machine needs at most 400 MiB for the parts. The data does not go through the
-   operator's computer, and the machine gets no B2 key.
+   operator key, and sends the machine only the `age` recipient and a presigned URL for each part.
+   Parts are 16 MiB. For larger servers, `archiveParts` increases the part size to keep the number
+   of URLs at or below 10,000. The machine runs `move-from-boat.sh export - | age -r <recipient>`.
+   Then `pool-archive-upload.py` reads the encrypted stream in order and calculates its SHA-256.
+   Up to 28 workers upload the parts. Each worker keeps one encrypted part in memory for retries.
+   The buffers use at most 448 MiB and at most a quarter of the available memory at startup.
+   The machine gets no B2 key. The data goes directly from the machine to B2.
 
-   From Virginia to B2 EU Central, some new connections are much slower than others. The workers
-   reuse open HTTPS connections after a successful upload. If the first attempt uses a new
-   connection and sends less than 500 KB/s for 10 seconds, the worker closes the connection.
-   For a retry or a reused connection, the limit is 30 seconds. A temporary failure causes a
-   retry of only that part, up to 12 retries (`PART_RETRIES`). A permanent refusal or an ETag
-   mismatch stops the upload. The operator gets the part list only if the export, encryption
-   and all uploads succeed.
+   The workers reuse open HTTPS connections. Each attempt runs on a separate thread so that a TLS
+   error cannot affect later attempts on the same thread. For the first two attempts, a worker
+   closes a connection if it sends less than 500 KB/s for 4 seconds or waits 10 seconds for a reply.
+   Later attempts use 30 seconds for both limits. A temporary failure causes a retry of only that
+   part, up to 12 retries (`PART_RETRIES`). A permanent refusal or an ETag mismatch stops the upload.
+   The operator gets the part list only if the export, compression, encryption and all uploads succeed.
+
+   `sync --apply --zstd-archives` compresses the TAR stream for ended plans with Zstandard level 1 and
+   two threads before encryption. The object name then ends in `.tar.zst.age`. Plan moves and a sync
+   without the option keep plain `.tar.age` archives. After decryption and checksum verification, the
+   restore script reads the first four bytes. For a Zstandard frame it uses `tar --zstd` to read the
+   manifest and extract the files. It can still read every plain TAR archive.
+
+   `openbot-pool-wait` sends `"restoreZstd":true` when the machine has `zstd`. The bootstrap installs
+   `zstd`. The offer step also installs `zstd`, with the new restore script and the new wait service,
+   so a machine that is only upgraded or offered again also gets it. The Worker
+   gives a `.tar.zst.age` archive only to a machine that sends `restoreZstd`. Another machine releases
+   the restore with no failure count, loses its offer, and the operator gets a **Pool restore lost**
+   alert that says to prepare it again. A plain archive goes to every machine that sends
+   `restoreVersion` 1. To stop compression, remove the option from the sync. Keep the Zstandard
+   restore path until all `.tar.zst.age` archives have expired.
+
+   `leaseweb-pool.ts refresh-offers [<machine>...] --apply` updates the free, ready machines while
+   they wait: for each one it withdraws the offer, installs `zstd`, copies the current hosting scripts
+   and offers it again with a new token. It does not change OpenBot or the data. Without `--apply` it
+   only lists the machines. A machine that fails stays without an offer; run `prepare` for it.
 
    Before the upload, `sync` aborts each incomplete multipart upload in the bucket that started more than
    6 hours ago (`UPLOAD_URL_SECONDS`). Its part URLs expired, so it cannot complete. A stopped `sync`
@@ -2640,6 +2660,7 @@ Each message is one line: an emoji and a bold word for the event, then the parts
 | A server starts on boat: no ready machine, the pool query failed, or its pool machine did not start it | `⛵ **Boat start** · <plan> server · <currency> · <server ID prefix> · <reason>` | `move` it when a machine is ready. `leaseweb-pool.ts boat` lists it. |
 | A pool start is lost (no sign-in in 4 minutes) | `🛠️ **Pool start lost** · <plan> server · <server ID prefix> · machine <host ID> · prepare it again` | `prepare --reinstall` the machine. |
 | `sync` puts the data of an ended plan in B2 and frees its machine | ``📦 **Archived** · <plan> server · `<email>` · <server ID prefix> · <size> in B2 · VPS <VPS ID> free · <cancelled or payment failed> · <time>`` | `prepare` the machine. |
+| `sync` cannot archive the data of an ended plan | `🛠️ **Archive failed** · <plan> server · <server ID prefix> · machine <host ID> · data erased after <date> with no archive · see the sync log` | Read the sync log and fix the cause before that date. The message has no error text, because the error can have output of the machine. |
 | A restore fails: the machine reports it, the machine has no `restoreVersion`, or no report comes in 3 hours | `🛠️ **Pool restore lost** · <plan> server · <server ID prefix> · machine <host ID> · <reason>` | Examine the machine; it can have customer data. `prepare --reinstall` it. |
 | An archived server waits for a restore machine: no ready machine, or `restore_failures` reached 2 | `🛠️ **Restore waits** · <plan> server · <currency> · <server ID prefix> · <reason>` | Add or `prepare` a machine, or examine the archive and set `restore_failures = 0`. |
 | A machine reports a finished restore | `♻️ **Restored** · <plan> server · <server ID prefix> · machine <host ID> · <time>` | None. |
